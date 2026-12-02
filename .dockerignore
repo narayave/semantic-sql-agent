@@ -1,0 +1,8 @@
+.venv
+.env
+.git
+traces
+*.pdf
+__pycache__
+data/payments.duckdb
+evals/last_run*.json

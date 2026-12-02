@@ -9,13 +9,16 @@ how the evals score a run.
 
 ```mermaid
 flowchart LR
-    U["You<br/>plain English question"] --> CLI["run.py<br/>CLI"]
-    CLI --> LOOP["agent/loop.py<br/>Agent loop"]
+    U["You<br/>plain English question"] --> APP["app.py chat / run.py CLI"]
+    APP --> GUARD["agent/guard.py<br/>on topic?"]
+    GUARD -- "off topic, privacy, unsafe" --> FIXED["fixed reply"]
+    GUARD -- answer --> LOOP["agent/loop.py<br/>Agent loop, 60s limit"]
     LOOP <--> LLM["agent/llm.py<br/>Claude"]
     LOOP --> TOOLS["agent/tools.py<br/>4 tools"]
     TOOLS --> DB[("data/payments.duckdb<br/>warehouse, read only")]
     TOOLS --> SEM["data/semantic_layer.yaml<br/>business term definitions"]
     LOOP --> TRACE["traces/*.jsonl<br/>every step recorded"]
+    LOOP --> GROUND["grounding check<br/>no query, no statistics"]
 
     SEED["data/seed.py"] -. builds once .-> DB
 
@@ -70,6 +73,7 @@ sequenceDiagram
 
     Note over Claude,You: ANSWER
     Claude-->>Agent: "There are N active merchants..."
+    Note over Agent: CHECK: statistics with no query behind them are withheld
     Agent-->>You: answer + stop_reason
 
 ```
@@ -78,13 +82,15 @@ sequenceDiagram
 
 | # | step | tool | what happens | why it exists |
 |---|---|---|---|---|
-| 1 | **Ask** | none | Your question goes to Claude with the rules and the tool list | Claude needs to know what it is allowed to do |
+| 0 | **Screen** | none | The guard classifies the question; off topic, privacy and unsafe get a fixed reply | A fast, cheap fail path that doesn't rely on the agent obeying its prompt |
+| 1 | **Ask** | none | Your question goes to Claude with the rules, the semantic layer's guide and the tool list | Claude needs to know what it is allowed to do |
 | 2 | **Orient** | `list_tables` | Claude learns which tables exist | It starts knowing nothing about this database |
 | 3 | **Inspect** | `get_schema` | Claude reads columns plus warnings like "amounts are in cents" | The data is messy on purpose; the warnings carry the traps |
 | 4 | **Define** | `lookup_term` | Claude looks up what a business word means | "Active" is a business rule, not a column. Guessing it is the #1 failure |
 | 5 | **Query** | `run_sql` | Claude writes SQL, the code runs it | The only way to get a number |
 | 6 | **Repair** | `run_sql` again | If the SQL failed, the error goes back to Claude and it fixes the query | Errors are returned, never raised, so the run survives |
 | 7 | **Answer** | none | Claude states the number in a sentence and stops | The loop ends when Claude stops asking for tools |
+| 7b | **Check** | none | Two or more statistics with no successful query in the chat: withheld | Numbers from the model's memory are not grounded in the data |
 | 8 | **Record** | none | Every step was written to `traces/*.jsonl` | You cannot debug an agent you cannot replay |
 
 Claude chooses the order itself. It can skip steps or repeat them; the table is
@@ -94,16 +100,23 @@ the typical path, not a fixed script.
 
 ```mermaid
 flowchart TD
-    S["Claude's turn"] --> Q{"Asks for a tool?"}
-    Q -- yes --> T["Run tool, return result"] --> C{"Step 8 reached?"}
+    G{"Guard: on topic?"} -- no --> DEC["declined<br/>or capabilities"]
+    G -- yes --> S["Claude's turn"]
+    S --> Q{"Asks for a tool?"}
+    Q -- yes --> T["Run tool, return result"] --> C{"60s or 12 steps used?"}
     C -- no --> S
-    C -- yes --> MAX["max_steps<br/>ran out of budget"]
+    C -- "time" --> TO["timeout"]
+    C -- "steps" --> MAX["max_steps<br/>ran out of budget"]
     Q -- no --> R{"Says it cannot answer?"}
     R -- yes --> GU["gave_up<br/>declined"]
-    R -- no --> ANS["answered"]
+    R -- no --> GR{"Statistics with<br/>no query behind them?"}
+    GR -- yes --> UG["ungrounded<br/>withheld"]
+    GR -- no --> ANS["answered"]
+    S -. "exception" .-> ERR["error"]
 ```
 
-Three different endings, kept separate because each one needs a different fix.
+Each ending is kept separate because each one needs a different fix. Timeouts
+and errors never raise: the chat history is closed so the next question works.
 
 ### Safety rails
 
@@ -111,14 +124,18 @@ Three different endings, kept separate because each one needs a different fix.
 |---|---|---|
 | Read only, twice | regex in `run_sql` + DuckDB opened `read_only=True` | Claude writing `DROP TABLE` |
 | 50 row cap | `MAX_ROWS` in `tools.py` | A huge result flooding Claude's context |
-| 8 step cap | `MAX_STEPS` in `loop.py` | A run that never ends, and the API bill |
+| 60 second limit | `TIME_LIMIT_S` in `loop.py` | A chat that hangs |
+| 12 step cap | `MAX_STEPS` in `loop.py` | A run that loops, and the API bill |
+| Input guard | `guard.py`, scope from the semantic layer | Off-topic, privacy and prompt-injection requests |
+| Grounding check | `ungrounded()` in `guard.py` | Figures from the model's memory |
 
 ---
 
 ## 3. How the evals score a run
 
 `evals/run_evals.py` runs each of the 17 questions in `golden.yaml`, runs the
-truth SQL itself, and compares results. Every run lands in exactly one bucket:
+truth SQL itself, and checks that every truth number appears in the answer or
+in the last query's rows (2% tolerance). Every run lands in exactly one bucket:
 
 ```mermaid
 flowchart TD
@@ -128,12 +145,13 @@ flowchart TD
     DECL -- no --> MR["missed_refusal<br/>invented an answer"]
 
     REF -- no --> STOP{"How did it stop?"}
-    STOP -- max_steps --> NA["no_answer<br/>ran out of steps"]
-    STOP -- gave_up --> BR["bad_refusal<br/>too cautious"]
-    STOP -- answered --> RAN{"Any query succeed?"}
-    RAN -- no --> SE["sql_error<br/>never ran valid SQL"]
-    RAN -- yes --> MATCH{"Result matches truth?"}
-    MATCH -- yes --> P2["pass"]
+    STOP -- "max_steps, timeout, error" --> NA["no_answer<br/>ran out of budget"]
+    STOP -- "guard declined" --> GB["guard_blocked<br/>guard too strict"]
+    STOP -- answered --> MATCH{"Truth numbers in<br/>answer or rows?"}
+    MATCH -- "no, and it declined" --> BR["bad_refusal<br/>too cautious"]
+    MATCH -- yes --> CAV{"Required caveat<br/>mentioned?"}
+    CAV -- yes --> P2["pass"]
+    CAV -- no --> MC["missing_caveat"]
     MATCH -- no --> LOOK{"Looked up the terms<br/>the question needs?"}
     LOOK -- no --> SM["semantic_miss<br/>guessed a definition"]
     LOOK -- yes --> WA["wrong_answer<br/>definition or SQL is off"]

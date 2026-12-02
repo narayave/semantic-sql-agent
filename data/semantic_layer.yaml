@@ -8,6 +8,26 @@
 # This is the single most important file in the repo. Everything else is
 # plumbing.
 
+# Appended to the agent's system prompt. Domain knowledge lives here, not in
+# the code, so it's versioned and reviewed with the terms it explains.
+guide: |
+  The data is a payments warehouse: merchants, card transactions, disputes
+  and payouts. Amounts are stored in cents; answer in dollars. Dates are
+  stored as ISO text, not DATE, so cast before comparing. Status columns have
+  inconsistent casing, so compare them case-insensitively.
+
+# What the input guardrail treats as on topic.
+scope: |
+  A payments company's merchant data: merchants and their risk tiers, card
+  transactions and their volume, disputes and chargebacks, and payouts to
+  merchants. Questions about these, at any level, are in scope.
+
+# The reply to "what can you do?", and the hint after an off-topic decline.
+capabilities: |
+  I answer questions about this payments data: merchants (active, churned,
+  risk tier), transaction volume, chargeback and dispute rates, and payouts.
+  For example: "What is the chargeback rate for high risk merchants?"
+
 tables:
   merchants:
     grain: one row per merchant

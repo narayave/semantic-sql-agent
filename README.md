@@ -14,7 +14,8 @@ condition, and the evals.
 pip install -r requirements.txt
 python data/seed.py                 # build the warehouse
 python run.py --demo                # offline, no API key, shows the repair loop
-python evals/test_harness.py        # negative tests on the scorer
+python evals/run_evals.py --scripted   # offline, proves the scorer end to end
+for t in tests/test_*.py; do python $t; done   # loop, guard and scorer tests
 ```
 
 With a key:
@@ -51,9 +52,13 @@ It opens at http://localhost:8501. Stop it with Ctrl+C. Without
 
 **Using it:**
 
-- Under each answer, the **tool calls** section shows every step, including
-  the SQL and any query the agent got wrong and fixed.
-- The sidebar lists the tables and the business terms the agent knows.
+- Under each answer, **How this was answered** shows the definitions used and
+  the SQL behind the number. A ranking or breakdown appears as a table built
+  straight from the query's rows. Schema lookups and repaired queries stay in
+  the trace.
+- Off-topic, privacy and "change the data" requests get a fixed reply from the
+  guard without running the agent. Every question has a 60-second limit.
+- The sidebar lists the business terms the agent knows.
 - **Clear conversation** starts fresh.
 - Each conversation is saved as one trace, `traces/chat-<id>.jsonl`. Read it
   with `python evals/show_trace.py chat`.
@@ -98,12 +103,16 @@ why that is worth doing.
 data/seed.py              builds a deliberately messy DuckDB warehouse
 data/semantic_layer.yaml  business term definitions   <- the important file
 agent/tools.py            four tools, typed schemas, read-only guard
-agent/loop.py             the agent loop
+agent/loop.py             the agent loop, with step and time limits
+agent/guard.py            input check before the agent, grounding check after
 agent/llm.py              Anthropic adapter + offline scripted adapter
 agent/trace.py            per-run JSONL traces
+app.py                    Streamlit chat
 evals/golden.yaml         17 cases with ground-truth SQL, 8 of them traps
-evals/run_evals.py        execution accuracy + failure buckets
-evals/test_harness.py     tests that the scorer can actually detect failure
+evals/run_evals.py        fact-based scoring, failure buckets, repeats, cost
+evals/history.jsonl       one line per full eval run: model, commit, score, cost
+tests/                    offline tests for the loop, the guard and the scorer
+Dockerfile                the chat app in a container
 ```
 
 ## The four tools
@@ -148,26 +157,33 @@ a prompt.
 
 ## The loop
 
-Max 8 steps. Each step the model picks tools, reads the results, decides what
-is next. Three things matter:
+Each step the model picks tools, reads the results, decides what is next.
+Three things matter:
 
 1. **Repair.** When `run_sql` fails, the error text comes back as a tool
    result. The model reads it and fixes the query. `python run.py --demo`
    walks through exactly this: a query against a column that does not exist,
    the binder error, then the corrected query.
-2. **Stopping.** A step cap, plus an explicit instruction to say it cannot
-   answer rather than invent one. Declining is recorded as `gave_up`, which is
-   a different outcome from `max_steps`, because they need different fixes.
+2. **Stopping.** A 60-second limit per question (`TIME_LIMIT_S`), a step cap
+   of 12 as a runaway guard, and an explicit instruction to say it cannot
+   answer rather than invent one. Every way a run ends is recorded as its own
+   `stop_reason` (`answered`, `gave_up`, `declined`, `ungrounded`,
+   `max_steps`, `timeout`, `error`), because each needs a different fix. A
+   timeout or error never raises: the chat history is closed cleanly so the
+   next question still works.
 3. **Tracing.** Every model turn and tool call is written to
    `traces/*.jsonl`. You cannot debug an agent without this, and the eval set
    gets built out of real traces later.
 
 ## Evals
 
-Scoring is **execution accuracy**: run the agent, take the result of its last
-successful query, compare against the ground-truth query in `golden.yaml`.
-Truth is stored as SQL rather than as a number, so the expected answers
-recompute whenever the warehouse is reseeded.
+Scoring is **fact-based**: every number the case's truth SQL returns must
+appear in the agent's answer, or in its last query's rows, within a 2%
+tolerance. "1.86%", "0.0186" and a result with extra columns all match a truth
+of 1.858. The first scorer compared the last query's rows exactly, and failed
+correct answers for their shape (see NOTES.md, Findings 1 and 2). Truth is
+stored as SQL rather than as a number, so the expected answers recompute
+whenever the warehouse is reseeded.
 
 The aggregate score is the least useful number in the output. The buckets are
 the point:
@@ -175,10 +191,11 @@ the point:
 | bucket | meaning | what it tells you to fix |
 |---|---|---|
 | `semantic_miss` | wrong, and never looked up a term it needed | the semantic layer, or the instruction to use it |
-| `sql_error` | never produced a query that ran | the schema tool, or the prompt |
-| `wrong_answer` | query ran, result did not match | the term definition itself |
-| `no_answer` | hit the step cap | the loop, or the step budget |
+| `wrong_answer` | answered, but an expected number is missing or off | the term definition, or the schema notes |
+| `missing_caveat` | right number, left out a caveat the case requires | the prompt |
+| `no_answer` | hit the step cap, the time limit, or an error | the loop, or why it wasted steps |
 | `bad_refusal` | declined something answerable | too cautious |
+| `guard_blocked` | the input guard declined something answerable | the guard's `scope` |
 | `missed_refusal` | invented an answer to an unanswerable question | too confident |
 
 Eight of the seventeen cases are **traps**: answerable the obvious wrong way.
@@ -192,16 +209,39 @@ There is also one case with no answer at all: there is no refunds table. The
 correct behaviour is to decline. An agent with no way to decline is an agent
 that hallucinates.
 
-`evals/test_harness.py` drives six deliberately broken agents through the
-scorer and asserts each failure lands in the right bucket, because a scorer
-that has only ever seen passing runs has not been tested.
+`tests/test_evals.py` feeds the scorer known-good and known-bad answers and
+asserts each lands in the right bucket, because a scorer that has only ever
+seen passing runs has not been tested.
+
+Useful flags:
+
+```bash
+python evals/run_evals.py --repeat 3     # ask everything 3x: which cases are flaky?
+python evals/run_evals.py --no-guard     # measure what the input guard costs
+python evals/run_evals.py --history      # accuracy, latency and cost over time
+```
+
+Every full run appends a line to `evals/history.jsonl` with the model, the git
+commit, the score, the buckets and the cost, so runs can't get mixed up.
 
 ## Guardrails
 
-`run_sql` rejects anything other than a read. An agent that can `DROP TABLE` is
-a liability, and the tool is opened `read_only=True` as well so the guard is
-not the only line of defence. Results are capped at 50 rows so a wide query
-cannot blow the context window.
+Three layers, none of which depends on the agent obeying its own prompt:
+
+1. **Input check** (`agent/guard.py`). One fast, cheap Haiku call classifies
+   each question as `answer`, `capabilities`, `off_topic`, `privacy` or
+   `unsafe`. Anything but `answer` gets a fixed reply without running the
+   agent. What counts as on topic is the semantic layer's `scope`, so the
+   guard follows the dataset. It fails **open**: if the check errors, the
+   question goes to the agent, because blocking everything during an API blip
+   is worse.
+2. **Grounding check.** Plain code after the agent: an answer with two or more
+   statistics when no query in the conversation returned data came from the
+   model's memory, so it is withheld.
+3. **Tool layer.** `run_sql` rejects anything other than a read, and DuckDB is
+   opened `read_only=True` so the regex is not the only line of defence.
+   Results are capped at 50 rows so a wide query cannot blow the context
+   window.
 
 ## Where to take it next
 
@@ -211,6 +251,5 @@ cannot blow the context window.
   wrapper, roughly two hours.
 - Add an LLM-as-judge for the prose answer, then calibrate the judge against
   your own labels, because a judge is a system that needs evaluating too.
-- Log token cost per case and put cost next to accuracy in the scorecard.
 - Run the evals in CI and fail the build on regression. Prompts and tool
   definitions are code; changing one moves quality in ways nobody predicts.
