@@ -3,6 +3,6 @@ __pycache__/
 .env
 traces/
 data/payments.duckdb
-evals/last_run.json
+evals/last_run*.json
 .DS_Store
 .venv/

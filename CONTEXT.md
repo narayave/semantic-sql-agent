@@ -41,7 +41,7 @@ that the eval score drops, which is the interesting result.
 pip install -r requirements.txt
 python data/seed.py              # build the DuckDB warehouse
 python run.py --demo             # offline, no API key, shows the repair loop
-python evals/test_harness.py     # negative tests on the scorer
+for t in tests/test_*.py; do python $t; done   # loop, guard, scorer
 ```
 
 With a key:
@@ -63,8 +63,8 @@ agent/loop.py             the agent loop, system prompt, stop condition
 agent/llm.py              AnthropicLLM + ScriptedLLM (offline replay)
 agent/trace.py            per-run JSONL traces
 evals/golden.yaml         17 cases, ground truth stored as SQL, 8 traps
-evals/run_evals.py        execution accuracy + failure buckets
-evals/test_harness.py     proves the scorer can detect failure
+evals/run_evals.py        fact-based scoring + failure buckets
+tests/                    loop, guard and scorer tests, offline
 run.py                    CLI
 ```
 
@@ -84,12 +84,12 @@ other is the actual boundary.
 **Results are capped at 50 rows.** `MAX_ROWS` in `tools.py`. A wide query must
 not be able to blow the context window.
 
-**The loop has a hard step cap.** `MAX_STEPS = 8` in `loop.py`. An agent with
-no stop condition is a billing incident.
+**The loop has hard limits.** `MAX_STEPS = 12` and `TIME_LIMIT_S = 60` in
+`loop.py`. An agent with no stop condition is a billing incident.
 
 **Declining is a valid outcome, tracked separately.** `stop_reason` is one of
-`answered`, `gave_up`, `max_steps`. `gave_up` and `max_steps` are different
-failures needing different fixes, so do not collapse them.
+`answered`, `gave_up`, `declined`, `capabilities`, `ungrounded`, `max_steps`,
+`timeout`, `error`. Each needs a different fix, so do not collapse them.
 
 **Ground truth in `golden.yaml` is SQL, not a number.** Expected values are
 recomputed from the warehouse at eval time, so reseeding does not invalidate
@@ -135,9 +135,9 @@ that sentence measurably changes behaviour.
 
 ## 8. Evals
 
-Scoring is **execution accuracy**: run the agent, take the result of its last
-successful query, compare to the ground truth query. Floats compare with 1%
-relative tolerance (`TOL`).
+Scoring is **fact-based**: every number the truth query returns must appear in
+the answer or the last query's rows, within a relative tolerance
+(`DEFAULT_TOL`, 2%; a case's `tol` overrides it, 0 for ids).
 
 Buckets, in `run_evals.py::classify`:
 
@@ -145,9 +145,10 @@ Buckets, in `run_evals.py::classify`:
 |---|---|---|
 | `pass` | matched ground truth | nothing |
 | `semantic_miss` | wrong, and never looked up a term the case needs | the semantic layer, or the instruction to use it |
-| `sql_error` | never produced a query that ran | the schema tool, or the prompt |
-| `wrong_answer` | query ran, result did not match | the term definition itself |
-| `no_answer` | hit the step cap | the loop, or the step budget |
+| `wrong_answer` | answered, expected number missing or off | the term definition itself |
+| `missing_caveat` | right number, required caveat missing | the prompt |
+| `no_answer` | hit the step cap, time limit, or an error | the loop, or the step budget |
+| `guard_blocked` | input guard declined something answerable | the semantic layer's `scope` |
 | `bad_refusal` | declined something answerable | too cautious |
 | `missed_refusal` | invented an answer to an unanswerable question | too confident |
 
@@ -163,8 +164,8 @@ One case (`unanswerable_refunds`) has no answer: there is no refunds table. The
 correct behaviour is to decline. An agent with no way to decline is an agent
 that hallucinates.
 
-`evals/test_harness.py` drives six deliberately broken agents through the
-scorer and asserts each lands in the right bucket. **Run it after any change to
+`tests/test_evals.py` feeds the scorer known-good and known-bad answers
+and asserts each lands in the right bucket. **Run it after any change to
 `classify`.** A scorer that has only ever seen passing runs has not been
 tested.
 

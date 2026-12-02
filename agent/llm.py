@@ -24,6 +24,8 @@ class ToolCall:
 class ModelTurn:
     text: str = ""
     tool_calls: list[ToolCall] | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
 
     @property
     def wants_tools(self) -> bool:
@@ -47,8 +49,13 @@ class AnthropicLLM:
         self.model = model
         self.max_tokens = max_tokens
 
-    def turn(self, system: str, messages: list[dict], tools: list[dict]) -> ModelTurn:
-        resp = self.client.messages.create(
+    def turn(self, system: str, messages: list[dict], tools: list[dict],
+             timeout: float | None = None) -> ModelTurn:
+        client = self.client
+        if timeout is not None:
+            # No retries inside a deadline: a retried timeout would overrun it.
+            client = client.with_options(timeout=max(1.0, timeout), max_retries=0)
+        resp = client.messages.create(
             model=self.model,
             max_tokens=self.max_tokens,
             system=system,
@@ -62,7 +69,9 @@ class AnthropicLLM:
         messages.append({"role": "assistant", "content": [
             b.model_dump() for b in resp.content
         ]})
-        return ModelTurn(text=text, tool_calls=calls or None)
+        return ModelTurn(text=text, tool_calls=calls or None,
+                         input_tokens=resp.usage.input_tokens,
+                         output_tokens=resp.usage.output_tokens)
 
 
 class ScriptedLLM:
@@ -79,7 +88,8 @@ class ScriptedLLM:
         self.script = list(script)
         self.i = 0
 
-    def turn(self, system: str, messages: list[dict], tools: list[dict]) -> ModelTurn:
+    def turn(self, system: str, messages: list[dict], tools: list[dict],
+             timeout: float | None = None) -> ModelTurn:
         if self.i >= len(self.script):
             return ModelTurn(text="I cannot answer that with the tools available.")
         item = self.script[self.i]
