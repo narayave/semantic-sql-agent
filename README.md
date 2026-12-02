@@ -243,13 +243,83 @@ Three layers, none of which depends on the agent obeying its own prompt:
    Results are capped at 50 rows so a wide query cannot blow the context
    window.
 
-## Where to take it next
+## Where this is going
 
-- Swap the synthetic warehouse for a real public dataset and watch the eval
-  score drop. That drop is the interesting result.
-- Expose the same four tools as an **MCP server**. Same code, different
-  wrapper, roughly two hours.
-- Add an LLM-as-judge for the prose answer, then calibrate the judge against
-  your own labels, because a judge is a system that needs evaluating too.
-- Run the evals in CI and fail the build on regression. Prompts and tool
-  definitions are code; changing one moves quality in ways nobody predicts.
+### Why change datasets
+
+The payments warehouse was built by me, so I knew every trap before the agent
+did. A semantic layer written by the person who planted the traps proves the
+plumbing works, not that the approach does. The next step is data I didn't
+design, at a scale and shape I don't control.
+
+That data is **Wanderbricks** (`samples.wanderbricks`), a sample dataset that
+ships with Databricks: a simulated travel booking platform with users, hosts,
+properties, destinations, bookings, payments, reviews, clickstream, page views
+and support logs. It also moves the agent from a local DuckDB file onto a
+platform where the data actually lives, which is the point: Snowflake or
+Databricks, the warehouse is just where the data is, and the agent shouldn't
+care.
+
+### The use case: a travel agency
+
+One story, three jobs, each grounded in the same bookings data:
+
+| agent | the question it answers | data | outside the warehouse |
+|---|---|---|---|
+| **Customer insights** | Who are our travellers, where do they book, how do they rate their stays? | users, bookings, properties, destinations, reviews | none |
+| **Supply** | Where is demand outrunning what we list, and what should we add there? | clickstream searches and page views vs. properties and bookings | Airbnb MCP: what's already on the market there |
+| **Recommendations** | Where should this traveller go next, and where should they stay? | the traveller's bookings, ratings and searches | Google Maps MCP: places, routes and weather |
+
+The first is the current agent pointed at new data. The other two need the
+warehouse **and** the outside world, which is where MCP comes in: the warehouse
+knows our bookings, not what's near a destination or what competitors list.
+
+Later the same system faces the travellers themselves: sign in and ask "when is
+my next trip?" or "where should I go next?". That's a different problem,
+because a traveller must only ever see their own rows.
+
+### The order, and why
+
+1. **One backend, then one agent, measured.** Databricks backend, then a
+   semantic layer and golden set for Wanderbricks. The eval score will drop
+   compared with payments. The drop, and which buckets it lands in, is the
+   first real result.
+2. **External tools.** Connect the Maps and Airbnb MCP servers to the same
+   loop, with the same trace, time limit and grounding check as the SQL tools.
+3. **Specialists only if one agent falls short.** Before splitting into three
+   agents and a coordinator, run one agent with every tool on the same
+   questions. Multi-agent adds latency, cost and new ways to fail; it has to
+   earn its place in the eval numbers, not the diagram.
+4. **Production.** An API between the UI and the agent, a session store,
+   sign-in and rate limits, and observability across many questions rather
+   than one trace at a time.
+
+### What production changes
+
+- **Personal data.** `users` and `hosts` hold names and emails. The guard
+  already declines privacy questions, but the real control is column masks in
+  Unity Catalog, so the agent never sees what it shouldn't return.
+- **Traveller access.** Row filters enforced by the database, not the prompt.
+  Whatever SQL the model writes, it can only read the signed-in traveller's
+  rows.
+- **Outside servers are dependencies.** A slow or failing MCP server must not
+  sink the question. The Airbnb server scrapes the public site with no API
+  agreement, so it stays a local demo, off by default, and never deployed.
+- **Evals that stay repeatable.** External calls get recorded for the golden
+  set, so a weather change doesn't look like a regression.
+
+### Tracked as issues
+
+| step | issues |
+|---|---|
+| Databricks backend | [#7](https://github.com/narayave/semantic-sql-agent/issues/7) shared tool code, [#14](https://github.com/narayave/semantic-sql-agent/issues/14) |
+| Customer insights agent | [#15](https://github.com/narayave/semantic-sql-agent/issues/15) |
+| External MCP servers | [#17](https://github.com/narayave/semantic-sql-agent/issues/17) |
+| Supply and recommendation agents | [#23](https://github.com/narayave/semantic-sql-agent/issues/23), [#24](https://github.com/narayave/semantic-sql-agent/issues/24) |
+| Coordinator | [#18](https://github.com/narayave/semantic-sql-agent/issues/18), with [#16](https://github.com/narayave/semantic-sql-agent/issues/16) to expose the tools over MCP |
+| Production | [#19](https://github.com/narayave/semantic-sql-agent/issues/19) API, [#20](https://github.com/narayave/semantic-sql-agent/issues/20) sessions, [#21](https://github.com/narayave/semantic-sql-agent/issues/21) auth and PII, [#22](https://github.com/narayave/semantic-sql-agent/issues/22) observability |
+| Travellers chat about their own bookings | [#25](https://github.com/narayave/semantic-sql-agent/issues/25) |
+
+Smaller ideas, not yet scheduled: an LLM-as-judge for the prose answer,
+calibrated against my own labels, and running the evals in CI so a prompt
+change that drops the score fails the build.
